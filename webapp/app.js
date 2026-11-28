@@ -339,6 +339,304 @@ async function updateDashboard() {
     }
 }
 
+// --- DAILY DATA INTERPOLATION HELPERS ---
+const SHORT_GAP_MAX_SLOTS = 3; // <= 15 minutes (3 x 5-min slots) uses linear interpolation
+const REFERENCE_HISTORY_DAYS = 7;
+const MAX_REASONABLE_POWER_W = 50000;
+const p1DailyCache = new Map();
+
+function timeToMinutes(timeStr) {
+    if (!timeStr || !timeStr.includes(':')) return null;
+    const [h, m] = timeStr.split(':').map(Number);
+    if (isNaN(h) || isNaN(m)) return null;
+    return h * 60 + m;
+}
+
+function minutesToTime(totalMinutes) {
+    const wrapped = ((totalMinutes % (24 * 60)) + (24 * 60)) % (24 * 60);
+    const h = Math.floor(wrapped / 60);
+    const m = wrapped % 60;
+    return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+}
+
+function buildDailyTimeLabels(timeMap) {
+    let minMinutes = Infinity;
+    let maxMinutes = -Infinity;
+
+    for (const key of timeMap.keys()) {
+        const mins = timeToMinutes(key);
+        if (mins !== null) {
+            if (mins < minMinutes) minMinutes = mins;
+            if (mins > maxMinutes) maxMinutes = mins;
+        }
+    }
+
+    if (!isFinite(minMinutes) || !isFinite(maxMinutes)) return [];
+
+    const labels = [];
+    for (let m = minMinutes; m <= maxMinutes; m += 5) {
+        labels.push(minutesToTime(m));
+    }
+    return labels;
+}
+
+function findP1Gaps(labels, timeMap) {
+    const gaps = [];
+    let prevIdx = null;
+
+    for (let i = 0; i < labels.length; i++) {
+        const slot = timeMap.get(labels[i]);
+        const hasP1 = slot && slot.grid !== null;
+        if (hasP1) {
+            if (prevIdx !== null && i - prevIdx > 1) {
+                gaps.push({ prevIdx, nextIdx: i, count: i - prevIdx - 1 });
+            }
+            prevIdx = i;
+        }
+    }
+    return gaps;
+}
+
+async function fetchCachedP1Daily(date) {
+    const yyyy = date.getFullYear();
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const dd = String(date.getDate()).padStart(2, '0');
+    const key = `${yyyy}${mm}${dd}`;
+
+    if (p1DailyCache.has(key)) return p1DailyCache.get(key);
+    const data = await fetchP1DailyData(date);
+
+    const now = typeof getServerNow === 'function' ? getServerNow() : new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (date < todayStart) {
+        p1DailyCache.set(key, data);
+    }
+    return data;
+}
+
+async function buildP1ReferenceProfile(selectedDate, numDays = REFERENCE_HISTORY_DAYS) {
+    const dayPromises = [];
+    for (let offset = 1; offset <= numDays; offset++) {
+        const d = new Date(selectedDate);
+        d.setDate(d.getDate() - offset);
+        dayPromises.push(fetchCachedP1Daily(d));
+    }
+
+    const daysData = await Promise.all(dayPromises);
+    const agg = new Map();
+
+    daysData.forEach(records => {
+        // Aggregate per day first so high-frequency days don't outweigh sparse days
+        const dayBuckets = new Map();
+        records.forEach(r => {
+            const timeKey = typeof roundTo5Minutes === 'function' ? roundTo5Minutes(r.timeOnly) : r.timeOnly;
+            if (!timeKey) return;
+            const b = dayBuckets.get(timeKey) || { gridSum: 0, chargerSum: 0, count: 0 };
+            b.gridSum += r.active_power_w;
+            b.chargerSum += (r.charger_power_w || 0);
+            b.count += 1;
+            dayBuckets.set(timeKey, b);
+        });
+
+        dayBuckets.forEach((b, timeKey) => {
+            const entry = agg.get(timeKey) || { gridSum: 0, chargerSum: 0, days: 0 };
+            entry.gridSum += b.gridSum / b.count;
+            entry.chargerSum += b.chargerSum / b.count;
+            entry.days += 1;
+            agg.set(timeKey, entry);
+        });
+    });
+
+    const refMap = new Map();
+    agg.forEach((entry, timeKey) => {
+        refMap.set(timeKey, {
+            grid: entry.gridSum / entry.days,
+            charger: entry.chargerSum / entry.days
+        });
+    });
+    return refMap;
+}
+
+function buildReferenceSeriesForGap(labels, prevIdx, nextIdx, refMap, field) {
+    if (!refMap || refMap.size === 0) return null;
+
+    const totalPoints = nextIdx - prevIdx + 1;
+    const raw = new Array(totalPoints).fill(null);
+    let validInterior = 0;
+
+    for (let k = 0; k < totalPoints; k++) {
+        const refSlot = refMap.get(labels[prevIdx + k]);
+        if (refSlot && refSlot[field] !== null && refSlot[field] !== undefined) {
+            raw[k] = refSlot[field];
+            if (k > 0 && k < totalPoints - 1) validInterior++;
+        }
+    }
+
+    const gapCount = totalPoints - 2;
+    if (validInterior === 0 || validInterior < Math.ceil(gapCount * 0.5)) return null;
+
+    // Fill any missing edge/interior points in the reference series linearly
+    const firstValid = raw.findIndex(v => v !== null);
+    for (let k = 0; k < firstValid; k++) raw[k] = raw[firstValid];
+    let lastValid = raw.length - 1;
+    while (lastValid >= 0 && raw[lastValid] === null) lastValid--;
+    for (let k = lastValid + 1; k < raw.length; k++) raw[k] = raw[lastValid];
+
+    let prev = 0;
+    for (let k = 1; k < raw.length; k++) {
+        if (raw[k] !== null) {
+            if (k - prev > 1) {
+                for (let j = prev + 1; j < k; j++) {
+                    const u = (j - prev) / (k - prev);
+                    raw[j] = raw[prev] + (raw[k] - raw[prev]) * u;
+                }
+            }
+            prev = k;
+        }
+    }
+
+    return raw;
+}
+
+function interpolateLongSeries(prevVal, nextVal, gapCount, refSeries, targetAvgW, minVal = -Infinity) {
+    const denom = gapCount + 1;
+    const base = new Array(gapCount);
+    const sinWeights = new Array(gapCount);
+    let baseSum = 0;
+    let sinSum = 0;
+
+    for (let k = 1; k <= gapCount; k++) {
+        const u = k / denom;
+        const linear = prevVal + (nextVal - prevVal) * u;
+        let shape = 0;
+        if (refSeries) {
+            const refLinear = refSeries[0] + (refSeries[gapCount + 1] - refSeries[0]) * u;
+            shape = refSeries[k] - refLinear;
+        }
+        const val = linear + shape;
+        const w = Math.sin(Math.PI * u);
+        base[k - 1] = val;
+        sinWeights[k - 1] = w;
+        baseSum += val;
+        sinSum += w;
+    }
+
+    let deltaOffset = 0;
+    if (targetAvgW !== null && sinSum > 0) {
+        const baseMean = baseSum / gapCount;
+        const sinMean = sinSum / gapCount;
+        deltaOffset = (targetAvgW - baseMean) / sinMean;
+    }
+
+    return base.map((val, idx) => {
+        const adjusted = val + deltaOffset * sinWeights[idx];
+        return Math.round(Math.max(minVal, adjusted));
+    });
+}
+
+function interpolateDailyData(labels, timeMap, gaps, refMap) {
+    labels.forEach(t => {
+        if (!timeMap.has(t)) {
+            timeMap.set(t, { pv: null, grid: null, charger: null });
+        }
+    });
+
+    gaps.forEach(({ prevIdx, nextIdx, count }) => {
+        const prevSlot = timeMap.get(labels[prevIdx]);
+        const nextSlot = timeMap.get(labels[nextIdx]);
+        const prevGrid = prevSlot.grid;
+        const nextGrid = nextSlot.grid;
+        const prevCharger = prevSlot.charger !== null ? prevSlot.charger : 0;
+        const nextCharger = nextSlot.charger !== null ? nextSlot.charger : 0;
+
+        if (count <= SHORT_GAP_MAX_SLOTS) {
+            for (let k = 1; k <= count; k++) {
+                const u = k / (count + 1);
+                const slot = timeMap.get(labels[prevIdx + k]);
+                slot.grid = Math.round(prevGrid + (nextGrid - prevGrid) * u);
+                slot.charger = Math.round(Math.max(0, prevCharger + (nextCharger - prevCharger) * u));
+                slot.gridInterpolated = true;
+                slot.chargerInterpolated = true;
+            }
+            return;
+        }
+
+        const durationHours = (nextIdx - prevIdx) * (5 / 60);
+        let targetGridAvgW = null;
+        if (
+            prevSlot.import_kwh != null && nextSlot.import_kwh != null &&
+            prevSlot.export_kwh != null && nextSlot.export_kwh != null &&
+            nextSlot.import_kwh >= prevSlot.import_kwh &&
+            nextSlot.export_kwh >= prevSlot.export_kwh &&
+            durationHours > 0
+        ) {
+            const netKWh = (nextSlot.import_kwh - prevSlot.import_kwh) - (nextSlot.export_kwh - prevSlot.export_kwh);
+            const avgW = (netKWh * 1000) / durationHours;
+            if (Math.abs(avgW) <= MAX_REASONABLE_POWER_W) {
+                targetGridAvgW = avgW;
+            }
+        }
+
+        let targetChargerAvgW = null;
+        let chargerZeroEnergy = false;
+        if (
+            prevSlot.charger_total_kwh != null && nextSlot.charger_total_kwh != null &&
+            nextSlot.charger_total_kwh >= prevSlot.charger_total_kwh &&
+            durationHours > 0
+        ) {
+            const chgKWh = nextSlot.charger_total_kwh - prevSlot.charger_total_kwh;
+            if (chgKWh <= 0.001) {
+                chargerZeroEnergy = true;
+                targetChargerAvgW = 0;
+            } else {
+                const avgW = (chgKWh * 1000) / durationHours;
+                if (avgW <= MAX_REASONABLE_POWER_W) {
+                    targetChargerAvgW = avgW;
+                }
+            }
+        }
+
+        const refGrid = buildReferenceSeriesForGap(labels, prevIdx, nextIdx, refMap, 'grid');
+        const gridValues = interpolateLongSeries(prevGrid, nextGrid, count, refGrid, targetGridAvgW);
+
+        let chargerValues;
+        if (chargerZeroEnergy) {
+            chargerValues = new Array(count).fill(0);
+        } else {
+            const refCharger = buildReferenceSeriesForGap(labels, prevIdx, nextIdx, refMap, 'charger');
+            chargerValues = interpolateLongSeries(prevCharger, nextCharger, count, refCharger, targetChargerAvgW, 0);
+        }
+
+        for (let k = 1; k <= count; k++) {
+            const slot = timeMap.get(labels[prevIdx + k]);
+            slot.grid = gridValues[k - 1];
+            slot.charger = chargerValues[k - 1];
+            slot.gridInterpolated = true;
+            slot.chargerInterpolated = true;
+        }
+    });
+
+    // Interpolate short PV gaps (<= 15 min) when both neighbors have positive generation
+    let prevPvIdx = null;
+    for (let i = 0; i < labels.length; i++) {
+        const slot = timeMap.get(labels[i]);
+        if (slot.pv !== null) {
+            if (prevPvIdx !== null && i - prevPvIdx > 1 && (i - prevPvIdx - 1) <= SHORT_GAP_MAX_SLOTS) {
+                const prevPv = timeMap.get(labels[prevPvIdx]).pv;
+                const nextPv = slot.pv;
+                if (prevPv > 0 && nextPv > 0) {
+                    const gapLen = i - prevPvIdx - 1;
+                    for (let k = 1; k <= gapLen; k++) {
+                        const u = k / (gapLen + 1);
+                        timeMap.get(labels[prevPvIdx + k]).pv = Math.round(prevPv + (nextPv - prevPv) * u);
+                    }
+                }
+            }
+            prevPvIdx = i;
+        }
+    }
+}
+
 // --- DAILY VIEW ---
 async function renderDailyView() {
     const datePicker = document.getElementById('date-select');
@@ -422,7 +720,7 @@ async function renderDailyView() {
     });
 
     p1Data.forEach(d => {
-        const timeKey = d.timeOnly;
+        const timeKey = typeof roundTo5Minutes === 'function' ? roundTo5Minutes(d.timeOnly) : d.timeOnly;
         if (!timeKey) return;
         const existing = timeMap.get(timeKey) || { pv: null, grid: null, charger: null, gridSum: 0, chargerSum: 0, count: 0 };
         
@@ -431,11 +729,25 @@ async function renderDailyView() {
         existing.count = (existing.count || 0) + 1;
         existing.grid = Math.round(existing.gridSum / existing.count);
         existing.charger = Math.round(existing.chargerSum / existing.count);
+        existing.import_kwh = d.import_kwh;
+        existing.export_kwh = d.export_kwh;
+        existing.charger_total_kwh = d.charger_total_kwh;
 
         timeMap.set(timeKey, existing);
     });
 
-    const labels = Array.from(timeMap.keys()).sort();
+    const labels = buildDailyTimeLabels(timeMap);
+    const p1Gaps = findP1Gaps(labels, timeMap);
+    const hasLongGap = p1Gaps.some(g => g.count > SHORT_GAP_MAX_SLOTS);
+    const refMap = hasLongGap ? await buildP1ReferenceProfile(selectedDate) : null;
+
+    interpolateDailyData(labels, timeMap, p1Gaps, refMap);
+
+    const gridInterpolatedFlags = labels.map(t => Boolean(timeMap.get(t).gridInterpolated));
+    const chargerInterpolatedFlags = labels.map(t => Boolean(timeMap.get(t).chargerInterpolated));
+    const interpolatedSegmentDash = flags => ({
+        borderDash: ctx => (flags[ctx.p0DataIndex] || flags[ctx.p1DataIndex]) ? [4, 4] : undefined
+    });
     
     const dailyForecast = isToday && Object.keys(distributions.daily).length > 0 ? {
         label: translate('forecast'),
@@ -465,6 +777,8 @@ async function renderDailyView() {
         { 
             label: translate('gridPowerLabelW'), 
             data: labels.map(t => timeMap.get(t).grid), 
+            interpolatedFlags: gridInterpolatedFlags,
+            segment: interpolatedSegmentDash(gridInterpolatedFlags),
             borderColor: '#ef4444', 
             borderWidth: 1.5,
             pointRadius: 0,
@@ -476,6 +790,8 @@ async function renderDailyView() {
         { 
             label: translate('chargerPowerLabelW'), 
             data: labels.map(t => timeMap.get(t).charger), 
+            interpolatedFlags: chargerInterpolatedFlags,
+            segment: interpolatedSegmentDash(chargerInterpolatedFlags),
             borderColor: '#3b82f6', 
             borderWidth: 1.5,
             pointRadius: 0,
@@ -838,7 +1154,20 @@ function drawChart(labels, datasets, yAxisTitle) {
                     padding: 12,
                     boxPadding: 6,
                     usePointStyle: true,
-                    cornerRadius: 8
+                    cornerRadius: 8,
+                    callbacks: {
+                        label: (context) => {
+                            let label = context.dataset.label || '';
+                            if (label) label += ': ';
+                            if (context.parsed.y !== null && context.parsed.y !== undefined) {
+                                label += context.parsed.y;
+                            }
+                            if (context.dataset.interpolatedFlags && context.dataset.interpolatedFlags[context.dataIndex]) {
+                                label += ` (${translate('interpolated')})`;
+                            }
+                            return label;
+                        }
+                    }
                 }
             }
         }
