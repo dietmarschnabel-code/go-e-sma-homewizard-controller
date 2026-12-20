@@ -52,13 +52,13 @@ rpmbuild --define "_topdir $(pwd)/rpmbuild" -ba go-e-sma-homewizard-controller.s
 ### Option 1: Using dnf (Recommended for Fedora/RHEL 8+)
 
 ```bash
-sudo dnf install ./go-e-sma-homewizard-controller-1.0.0-1.noarch.rpm
+sudo dnf install ./go-e-sma-homewizard-controller-1.0.1-1.noarch.rpm
 ```
 
 ### Option 2: Using rpm
 
 ```bash
-sudo rpm -ivh ./go-e-sma-homewizard-controller-1.0.0-1.noarch.rpm
+sudo rpm -ivh ./go-e-sma-homewizard-controller-1.0.1-1.noarch.rpm
 ```
 
 ### Option 3: Direct Installation (Development)

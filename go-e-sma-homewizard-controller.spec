@@ -1,5 +1,5 @@
 Name:           go-e-sma-homewizard-controller
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        go-e-charger load management controller with PV support
 License:        MIT
@@ -22,7 +22,7 @@ Features:
 %setup -q
 
 %build
-go build -o %{name} go-e-sma-homewizard-controller.go nighttime_basic.go
+go build -o %{name} .
 
 %install
 # Create directories
@@ -99,7 +99,13 @@ systemctl daemon-reload >/dev/null 2>&1 || true
 %dir %{_localstatedir}/log/%{name}
 
 %changelog
-* Thu Aug 14 2026 Dietmar Schnabel <dietmar@example.com> - 1.0.0-1
+* Sun Dec 20 2026 Dietmar Schnabel <dschnabel64@gmail.com> - 1.0.1-1
+  - Add optional Modbus TCP charger transport; HTTP remains the default
+  - Add configurable Modbus TCP port and unit ID
+  - Add transport selection through configuration, environment, and CLI
+  - Release candidate pending hardware and integration testing
+
+* Thu Aug 14 2026 Dietmar Schnabel <dschnabel64@gmail.com> - 1.0.0-1
   - Initial RPM package release
   - Refactored bash script with function-based architecture
   - Added configuration file support

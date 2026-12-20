@@ -1,3 +1,12 @@
+go-e-sma-homewizard-controller (1.0.1-1) focal; urgency=medium
+
+  * Add optional Modbus TCP charger transport; HTTP remains the default.
+  * Add configurable Modbus TCP port and unit ID.
+  * Add configuration, environment-variable, and command-line transport selection.
+  * Mark this version as pending hardware and integration testing.
+
+ -- Dietmar Schnabel <dschnabel64@gmail.com>  Sun, 20 Dec 2026 20:30:00 +0100
+
 go-e-sma-homewizard-controller (1.0.0-1) focal; urgency=medium
 
   * Initial Debian package release
@@ -6,4 +15,4 @@ go-e-sma-homewizard-controller (1.0.0-1) focal; urgency=medium
   * Added systemd service integration
   * Added comprehensive logging and debug mode
 
- -- Dietmar Schnabel <dietmar@example.com>  Wed, 13 Aug 2026 12:00:00 +0000
+ -- Dietmar Schnabel <dschnabel64@gmail.com>  Wed, 13 Aug 2026 12:00:00 +0000

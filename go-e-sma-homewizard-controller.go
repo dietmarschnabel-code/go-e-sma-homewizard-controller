@@ -56,6 +56,9 @@ const (
 // Config holds the execution parameters
 type Config struct {
 	ChargerIP          string
+	ChargerTransport   string // "http" (default) or "modbus"
+	ChargerPort        int
+	ChargerUnit        int
 	P1IP               string
 	P1CSVPath          string
 	PVDataDir          string
@@ -75,13 +78,15 @@ var (
 	httpClient  = &http.Client{Timeout: CurlTimeout}
 )
 
-// ChargerStatus maps the go-eCharger API response
+// ChargerStatus is the charger snapshot used by load management and CSV logging.
+// Amp, Psm, PowerW, and EnergyWh come from Modbus. Lmo still comes from HTTP,
+// because the published Modbus map has no logic-mode register.
 type ChargerStatus struct {
-	Lmo *int      `json:"lmo"`
-	Amp *int      `json:"amp"`
-	Psm *int      `json:"psm"` // Phase switch mode: 0=auto/3-phase, 1=1-phase
-	Nrg []float64 `json:"nrg"`
-	Eto *float64  `json:"eto"` // Total energy charged in Wh
+	Lmo      *int
+	Amp      *int
+	Psm      *int // Phase switch mode: 0=auto/3-phase, 1=1-phase, 2=3-phase
+	PowerW   int
+	EnergyWh float64
 }
 
 // HomeWizardData maps the complete P1 meter API response
@@ -91,16 +96,19 @@ type HomeWizardData struct {
 	TotalPowerExportKWh float64 `json:"total_power_export_kwh"`
 }
 
-// loadLinuxConfig attempts to read /etc/go-e-sma-homewizard-controller on Linux systems.
-func loadLinuxConfig() {
+// loadLinuxConfig reads the system configuration file without changing the
+// process environment. Explicit environment variables and CLI flags therefore
+// retain a well-defined precedence over file values.
+func loadLinuxConfig() map[string]string {
+	values := make(map[string]string)
 	if runtime.GOOS != "linux" {
-		return
+		return values
 	}
 
 	configPath := "/etc/go-e-sma-homewizard-controller/go-e-sma-homewizard-controller.conf"
 	file, err := os.Open(configPath)
 	if err != nil {
-		return
+		return values
 	}
 	defer file.Close()
 
@@ -110,81 +118,105 @@ func loadLinuxConfig() {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-
 		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			key := strings.TrimSpace(parts[0])
-			value := strings.TrimSpace(parts[1])
-			value = strings.Trim(value, `"'`)
-			os.Setenv(key, value)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		value := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+		if key != "" {
+			values[key] = value
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return
+		log.Printf("[WARN] Failed reading config file: %v", err)
 	}
+	return values
 }
 
-// initConfig parses flags and environment variables
+// initConfig applies defaults, config-file values, environment variables, and
+// finally CLI flags (highest priority).
 func initConfig() Config {
-	loadLinuxConfig()
+	fileValues := loadLinuxConfig()
+	value := func(key string) string {
+		if env, ok := os.LookupEnv(key); ok {
+			return env
+		}
+		return fileValues[key]
+	}
+	intValue := func(key string, fallback int) int {
+		if raw := value(key); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil {
+				log.Fatalf("Invalid %s value %q: %v", key, raw, err)
+			}
+			return parsed
+		}
+		return fallback
+	}
+	floatValue := func(key string, fallback float64) float64 {
+		if raw := value(key); raw != "" {
+			parsed, err := strconv.ParseFloat(raw, 64)
+			if err != nil {
+				log.Fatalf("Invalid %s value %q: %v", key, raw, err)
+			}
+			return parsed
+		}
+		return fallback
+	}
+	stringValue := func(key, fallback string) string {
+		if raw, ok := os.LookupEnv(key); ok {
+			return raw
+		}
+		if raw, ok := fileValues[key]; ok {
+			return raw
+		}
+		return fallback
+	}
 
-	c := Config{}
-	flag.StringVar(&c.ChargerIP, "charger", "192.168.1.50", "IP address of the go-eCharger")
-	flag.StringVar(&c.P1IP, "p1", "192.168.1.60", "IP address of the HomeWizard P1 Meter")
-	flag.StringVar(&c.P1CSVPath, "p1-csv", "p1_data.csv", "Base path to the output P1 CSV log file (leave empty to disable)")
-	flag.StringVar(&c.PVDataDir, "pv-dir", "pv", "Directory containing PV CSV files and distribution output files (leave empty to disable)")
-	flag.StringVar(&c.SMALogPath, "sma-log", "C:\\temp\\sma-update.log", "Path to the SMA log file (leave empty to disable)")
-	flag.IntVar(&c.MaxPowerLimitWatts, "max-power", 10000, "Maximum power limit in watts")
-	flag.IntVar(&c.SafetyMarginWatts, "margin", 300, "Safety margin in watts")
-	flag.IntVar(&c.PVPhaseMode, "pv-phase-mode", -1, "Phase mode for PV charging: -1=do not touch (default), 0=auto/3-phase, 1=1-phase only")
+	c := Config{
+		ChargerIP:          stringValue("CHARGER_IP", "192.168.1.50"),
+		ChargerTransport:   strings.ToLower(stringValue("CHARGER_TRANSPORT", "http")),
+		ChargerPort:        intValue("CHARGER_PORT", defaultChargerPort),
+		ChargerUnit:        intValue("CHARGER_UNIT_ID", defaultChargerUnit),
+		P1IP:               stringValue("P1_IP", "192.168.1.60"),
+		P1CSVPath:          stringValue("P1_CSV_FILE", "p1_data.csv"),
+		PVDataDir:          stringValue("PV_DATA_DIR", "pv"),
+		SMALogPath:         stringValue("SMA_LOG_FILE", `C:\temp\sma-update.log`),
+		MaxPowerLimitWatts: intValue("MAX_POWER_LIMIT_WATTS", 10000),
+		SafetyMarginWatts:  intValue("SAFETY_MARGIN_WATTS", 300),
+		PVPhaseMode:        intValue("PV_PHASE_MODE", -1),
+		Latitude:           floatValue("LATITUDE", 999.0),
+		Longitude:          floatValue("LONGITUDE", 999.0),
+	}
 
-	flag.Float64Var(&c.Latitude, "lat", 999.0, "Latitude (set to enable precise sunrise calculation)")
-	flag.Float64Var(&c.Longitude, "lng", 999.0, "Longitude (set to enable precise sunrise calculation)")
-
+	flag.StringVar(&c.ChargerIP, "charger", c.ChargerIP, "IP address of the go-e charger (Gemini, CORE, or PRO)")
+	flag.StringVar(&c.ChargerTransport, "charger-transport", c.ChargerTransport, "Charger transport: http (default) or modbus")
+	flag.IntVar(&c.ChargerPort, "charger-port", c.ChargerPort, "Modbus TCP port of the go-e charger (default 502)")
+	flag.IntVar(&c.ChargerUnit, "charger-unit", c.ChargerUnit, "Modbus unit ID of the go-e charger (default 1)")
+	flag.StringVar(&c.P1IP, "p1", c.P1IP, "IP address of the HomeWizard P1 Meter")
+	flag.StringVar(&c.P1CSVPath, "p1-csv", c.P1CSVPath, "Base path to the output P1 CSV log file (leave empty to disable)")
+	flag.StringVar(&c.PVDataDir, "pv-dir", c.PVDataDir, "Directory containing PV CSV files and distribution output files (leave empty to disable)")
+	flag.StringVar(&c.SMALogPath, "sma-log", c.SMALogPath, "Path to the SMA log file (leave empty to disable)")
+	flag.IntVar(&c.MaxPowerLimitWatts, "max-power", c.MaxPowerLimitWatts, "Maximum power limit in watts")
+	flag.IntVar(&c.SafetyMarginWatts, "margin", c.SafetyMarginWatts, "Safety margin in watts")
+	flag.IntVar(&c.PVPhaseMode, "pv-phase-mode", c.PVPhaseMode, "Phase mode for PV charging: -1=do not touch (default), 0=auto/3-phase, 1=1-phase only")
+	flag.Float64Var(&c.Latitude, "lat", c.Latitude, "Latitude (set to enable precise sunrise calculation)")
+	flag.Float64Var(&c.Longitude, "lng", c.Longitude, "Longitude (set to enable precise sunrise calculation)")
 	flag.BoolVar(&c.DebugMode, "debug", false, "Enable debug output")
 	flag.Parse()
 
-	if env := os.Getenv("CHARGER_IP"); env != "" {
-		c.ChargerIP = env
+	if c.ChargerTransport != "http" && c.ChargerTransport != "modbus" {
+		log.Fatalf("Invalid charger transport %q: use http or modbus", c.ChargerTransport)
 	}
-	if env := os.Getenv("P1_IP"); env != "" {
-		c.P1IP = env
-	}
-	if env := os.Getenv("P1_CSV_FILE"); env != "" {
-		c.P1CSVPath = env
-	}
-	if env := os.Getenv("PV_DATA_DIR"); env != "" {
-		c.PVDataDir = env
-	}
-	if env := os.Getenv("SMA_LOG_FILE"); env != "" {
-		c.SMALogPath = env
-	}
-	if env := os.Getenv("MAX_POWER_LIMIT_WATTS"); env != "" {
-		if val, err := strconv.Atoi(env); err == nil {
-			c.MaxPowerLimitWatts = val
+	if c.ChargerTransport == "modbus" {
+		if c.ChargerPort < 1 || c.ChargerPort > 65535 {
+			log.Fatalf("Invalid CHARGER_PORT %d: must be between 1 and 65535", c.ChargerPort)
+		}
+		if c.ChargerUnit < 1 || c.ChargerUnit > 247 {
+			log.Fatalf("Invalid CHARGER_UNIT_ID %d: must be between 1 and 247", c.ChargerUnit)
 		}
 	}
-	if env := os.Getenv("SAFETY_MARGIN_WATTS"); env != "" {
-		if val, err := strconv.Atoi(env); err == nil {
-			c.SafetyMarginWatts = val
-		}
-	}
-	if env := os.Getenv("PV_PHASE_MODE"); env != "" {
-		if val, err := strconv.Atoi(env); err == nil {
-			c.PVPhaseMode = val
-		}
-	}
-	if env := os.Getenv("LATITUDE"); env != "" {
-		if val, err := strconv.ParseFloat(env, 64); err == nil {
-			c.Latitude = val
-		}
-	}
-	if env := os.Getenv("LONGITUDE"); env != "" {
-		if val, err := strconv.ParseFloat(env, 64); err == nil {
-			c.Longitude = val
-		}
-	}
-
 	return c
 }
 
@@ -423,12 +455,8 @@ func logP1ToCSV(cfg Config) {
 	var chargerTotalKWh float64
 
 	if status, err := readChargerStatus(cfg); err == nil {
-		if len(status.Nrg) > 11 {
-			chargerPowerW = int(status.Nrg[11])
-		}
-		if status.Eto != nil {
-			chargerTotalKWh = *status.Eto / 1000.0
-		}
+		chargerPowerW = status.PowerW
+		chargerTotalKWh = status.EnergyWh / 1000.0
 	} else {
 		debugLog(cfg, "[P1 CSV] Failed to query charger status: %v", err)
 	}
@@ -485,41 +513,78 @@ func startP1CSVLogger(cfg Config, stopChan <-chan struct{}) {
 }
 
 func readChargerStatus(cfg Config) (ChargerStatus, error) {
+	if cfg.ChargerTransport == "modbus" {
+		status, err := readChargerModbus(cfg)
+		if err != nil {
+			return status, err
+		}
+		lmo, err := readLogicMode(cfg)
+		if err != nil {
+			debugLog(cfg, "Logic mode unavailable over HTTP, load management assumes non-PV mode: %v", err)
+			return status, nil
+		}
+		status.Lmo = &lmo
+		return status, nil
+	}
+	return readHTTPChargerStatus(cfg)
+}
+
+// readHTTPChargerStatus preserves the original HTTP-based charger status path.
+func readHTTPChargerStatus(cfg Config) (ChargerStatus, error) {
 	var status ChargerStatus
 	resp, err := httpClient.Get(fmt.Sprintf("http://%s/api/status?filter=lmo,amp,psm,nrg,eto", cfg.ChargerIP))
 	if err != nil {
 		return status, err
 	}
 	defer resp.Body.Close()
-
-	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+	if resp.StatusCode != http.StatusOK {
+		return status, fmt.Errorf("charger HTTP status: %s", resp.Status)
+	}
+	var body struct {
+		Lmo *int      `json:"lmo"`
+		Amp *int      `json:"amp"`
+		Psm *int      `json:"psm"`
+		Nrg []float64 `json:"nrg"`
+		Eto *float64  `json:"eto"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return status, err
+	}
+	status.Lmo, status.Amp, status.Psm = body.Lmo, body.Amp, body.Psm
+	if len(body.Nrg) > 11 {
+		status.PowerW = int(body.Nrg[11])
+	}
+	if body.Eto != nil {
+		status.EnergyWh = *body.Eto
 	}
 	return status, nil
 }
 
-func setChargerAmperage(cfg Config, amperage int) error {
-	url := fmt.Sprintf("http://%s/api/set?amp=%d", cfg.ChargerIP, amperage)
-	resp, err := httpClient.Get(url)
+// readLogicMode reads HTTP key lmo. The published Modbus map has no register for it.
+func readLogicMode(cfg Config) (int, error) {
+	resp, err := httpClient.Get(fmt.Sprintf("http://%s/api/status?filter=lmo", cfg.ChargerIP))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
-	debugLog(cfg, "Set charger amperage to %dA", amperage)
-	return nil
-}
-
-func setChargerPhaseMode(cfg Config, phaseMode int) error {
-	url := fmt.Sprintf("http://%s/api/set?psm=%d", cfg.ChargerIP, phaseMode)
-	resp, err := httpClient.Get(url)
-	if err != nil {
-		return err
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("charger HTTP status: %s", resp.Status)
 	}
-	defer resp.Body.Close()
-	debugLog(cfg, "Set charger phase mode to psm=%d", phaseMode)
-	return nil
+
+	var body struct {
+		Lmo *int `json:"lmo"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, err
+	}
+	if body.Lmo == nil {
+		return 0, fmt.Errorf("logic mode missing")
+	}
+	return *body.Lmo, nil
 }
 
+// sendPVData writes grid and PV power. go-e publishes no Modbus registers for
+// pGrid, pPv, or pAkku, so this stays on the local HTTP API.
 func sendPVData(cfg Config, housePower, pvPower int) error {
 	v := url.Values{}
 	v.Add("ids", fmt.Sprintf(`{"pGrid":%d,"pPv":%d,"pAkku":0}`, housePower, pvPower))
@@ -554,10 +619,7 @@ func runLoadManagement(cfg Config, targetLimitWatts, wattPerAmp int) {
 	if status.Psm != nil {
 		chargerPsm = *status.Psm
 	}
-	chargerPower := 0
-	if len(status.Nrg) > 11 {
-		chargerPower = int(status.Nrg[11])
-	}
+	chargerPower := status.PowerW
 
 	if chargerMode != PVMode || chargerPower > 4400 {
 		// Restore automatic phase switching (allow 3-phase) only if phase mode control is explicitly enabled (!= -1)
@@ -772,7 +834,8 @@ func main() {
 	wattPerAmp := Phases * Voltage
 
 	log.Println("[INFO] Starting Cross-Platform Controller...")
-	log.Printf("[INFO] Charger IP: %s | Meter IP: %s", cfg.ChargerIP, cfg.P1IP)
+	logChargerTransport(cfg)
+	log.Printf("[INFO] Meter IP: %s", cfg.P1IP)
 	log.Printf("[INFO] Power limit: %dW | Watt/Amp: %dW | PV Phase Mode: %d", targetLimitWatts, wattPerAmp, cfg.PVPhaseMode)
 	if cfg.SMALogPath == "" {
 		log.Println("[INFO] SMA Log parsing is DISABLED")
@@ -795,6 +858,7 @@ func main() {
 		case <-sigChan:
 			log.Println("[INFO] Shutting down gracefully")
 			close(stopCSVChan)
+			closeChargerModbus()
 			return
 		case <-ticker.C:
 			if loopCounter%PVUpdateIntervalS == 0 {

@@ -1,7 +1,7 @@
 Source: go-e-sma-homewizard-controller
 Section: misc
 Priority: optional
-Maintainer: Dietmar Schnabel <dietmar@example.com>
+Maintainer: Dietmar Schnabel <dschnabel64@gmail.com>
 Build-Depends: debhelper-compat (= 13), golang-go
 Standards-Version: 4.5.0
 Homepage: https://github.com/dietmarschnabel-code/go-e-sma-homewizard-controller
